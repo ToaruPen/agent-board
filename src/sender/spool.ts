@@ -13,8 +13,8 @@ import {
 import { join } from "node:path";
 import type { EventEnvelope } from "../shared/envelope.js";
 import { newEventId } from "../shared/ids.js";
+import { isInputWaitTool, isStateChanging } from "../shared/normalizer.js";
 import { PERF } from "../shared/perf.js";
-import { isStateChanging } from "../shared/normalizer.js";
 import { SENDER_VERSION } from "./payload.js";
 
 export interface SpoolCaps {
@@ -76,7 +76,9 @@ function isToolLine(line: string): boolean {
     const parsed: unknown = JSON.parse(line);
     if (typeof parsed !== "object" || parsed === null) return false;
     const name = (parsed as Record<string, unknown>).event_name;
-    return name === "PreToolUse" || name === "PostToolUse";
+    const tool = (parsed as Record<string, unknown>).tool_name;
+    if (typeof tool === "string" && isInputWaitTool(tool)) return false;
+    return name === "PreToolUse" || name === "PostToolUse" || name === "PostToolUseFailure";
   } catch {
     return false;
   }
@@ -211,8 +213,11 @@ export function appendDeadLetter(home: string, lines: string[], reason: string):
 }
 
 export function isToolPulse(envelope: EventEnvelope): boolean {
+  if (isStateChanging(envelope.event_name)) return false;
+  if (isInputWaitTool(envelope.tool_name)) return false;
   return (
-    !isStateChanging(envelope.event_name) &&
-    (envelope.event_name === "PreToolUse" || envelope.event_name === "PostToolUse")
+    envelope.event_name === "PreToolUse" ||
+    envelope.event_name === "PostToolUse" ||
+    envelope.event_name === "PostToolUseFailure"
   );
 }

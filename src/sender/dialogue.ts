@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import type { PendingCommand } from "../shared/dialogue.js";
+import type { SessionPendingCommand } from "../shared/dialogue.js";
 import type { Activity, EventEnvelope, Lifecycle } from "../shared/envelope.js";
 import { PERF } from "../shared/perf.js";
 
@@ -12,25 +12,36 @@ interface SessionActivity {
 
 const TRACKER_CAP = 1_000;
 const RUNNING_EVENTS = new Set([
+  "Elicitation",
+  "ElicitationResult",
   "Notification",
   "PermissionDenied",
   "PermissionRequest",
   "PostToolUse",
+  "PostToolUseFailure",
   "PreToolUse",
 ]);
 
 function nextActivity(
   prior: SessionActivity | undefined,
   eventName: string,
+  source?: string,
 ): SessionActivity | null {
-  if (eventName === "SessionStart") return { activity: "idle", lifecycle: "active" };
+  if (eventName === "SessionStart") {
+    if (source === "compact" && prior?.activity === "running") {
+      return { activity: "running", lifecycle: "active" };
+    }
+    return { activity: "idle", lifecycle: "active" };
+  }
   if (eventName === "UserPromptSubmit") return { activity: "running", lifecycle: "active" };
   if (eventName === "StopFailure") return { activity: "idle", lifecycle: "failed" };
   if (eventName === "SessionEnd") return { activity: "idle", lifecycle: "ended" };
   if (RUNNING_EVENTS.has(eventName)) {
     return { activity: "running", lifecycle: prior?.lifecycle ?? "active" };
   }
-  if (eventName === "Stop") return { activity: "idle", lifecycle: prior?.lifecycle ?? "active" };
+  if (eventName === "Stop" || eventName === "Interrupt") {
+    return { activity: "idle", lifecycle: prior?.lifecycle ?? "active" };
+  }
   return null;
 }
 
@@ -47,8 +58,9 @@ export class SessionActivityTracker {
 
   // Returns true when the tracked state changed, so the caller persists only on change.
   observe(envelope: EventEnvelope): boolean {
+    if (envelope.agent_id) return false;
     const prior = this.sessions.get(envelope.session_id);
-    const next = nextActivity(prior, envelope.event_name);
+    const next = nextActivity(prior, envelope.event_name, envelope.source);
     if (!next) return false;
     this.sessions.delete(envelope.session_id);
     this.sessions.set(envelope.session_id, next);
@@ -164,7 +176,7 @@ function writerLockLine(output: string): string | null {
 }
 
 export async function executeCommand(
-  command: PendingCommand,
+  command: SessionPendingCommand,
   options: { claudeBin?: string; codexBin?: string; run?: CliRunner; timeoutMs?: number } = {},
 ): Promise<ExecutionOutcome> {
   const claudeBin = options.claudeBin ?? process.env.AGENT_BOARD_CLAUDE_BIN ?? "claude";

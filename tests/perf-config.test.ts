@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { SENDER_PERF } from "../src/sender/config.js";
+import { detectCli } from "../src/sender/payload.js";
+import { DEFAULT_SPOOL_CAPS, spoolPath } from "../src/sender/spool.js";
 import {
   EVENT_WINDOW_PER_SESSION,
   MAX_INGEST_BYTES,
@@ -7,9 +10,6 @@ import {
 } from "../src/shared/limits.js";
 import { setLogLevel } from "../src/shared/logger.js";
 import { PERF } from "../src/shared/perf.js";
-import { SENDER_PERF } from "../src/sender/config.js";
-import { detectCli } from "../src/sender/payload.js";
-import { DEFAULT_SPOOL_CAPS, spoolPath } from "../src/sender/spool.js";
 import { sha256Hex, timingSafeEqual } from "../src/worker/auth.js";
 import { WORKER_PERF } from "../src/worker/store.js";
 

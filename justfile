@@ -16,6 +16,9 @@ fmt:
 dev:
     npm run dev
 
+demo:
+    node scripts/demo-live.mjs
+
 deploy:
     npm run deploy
 

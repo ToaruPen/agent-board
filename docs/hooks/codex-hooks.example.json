@@ -1,6 +1,6 @@
 {
   "hooks": {
-    "Notification": [{ "hooks": [{ "command": "~/.agent-board/bin/send", "type": "command" }] }],
+    "Interrupt": [{ "hooks": [{ "command": "~/.agent-board/bin/send", "type": "command" }] }],
     "PermissionRequest": [
       { "hooks": [{ "command": "~/.agent-board/bin/send", "type": "command" }] }
     ],

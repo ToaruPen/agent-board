@@ -213,6 +213,37 @@ try {
     const events = (await eventsResponse.json()).events;
     assert(events.length === 200, `event window should cap at 200, got ${events.length}`);
 
+    // Verify bounded SQL rowsRead at per-session event cap (200 events)
+    const beforeCapBatch = await metrics(base);
+    const capRes = await fetch(`${base}/api/ingest`, {
+      body: JSON.stringify({
+        events: [
+          {
+            cli: "claude-code",
+            cli_version: "perf",
+            event_id: "cap-check-1",
+            event_name: "PreToolUse",
+            occurred_at: new Date().toISOString(),
+            pulse_count: 1,
+            sender_version: "perf",
+            session_id: "flood-session",
+            tool_name: "Read",
+            v: 1,
+          },
+        ],
+        sent_at: new Date().toISOString(),
+      }),
+      headers: { authorization: `Bearer ${machineToken}`, "content-type": "application/json" },
+      method: "POST",
+    });
+    assert(capRes.ok, `cap check ingest returned ${capRes.status}`);
+    const afterCapBatch = await metrics(base);
+    const rowsReadDelta = afterCapBatch.sqlRowsRead - beforeCapBatch.sqlRowsRead;
+    assert(
+      rowsReadDelta < 100,
+      `expected bounded sqlRowsRead (<100) at event cap, got ${rowsReadDelta}`,
+    );
+
     process.stdout.write("perf local passed\n");
     process.stdout.write(
       `hook latency p50 ${p50.toFixed(1)}ms p95 ${p95.toFixed(1)}ms budget 150ms\n`,
@@ -221,6 +252,7 @@ try {
     process.stdout.write(`spool lines before daemon ${spoolBefore}\n`);
     process.stdout.write(`coalesced delta ${JSON.stringify(delta)}\n`);
     process.stdout.write("event window after 250 flood events 200\n");
+    process.stdout.write(`sqlRowsRead for 1-event ingest at per-session cap ${rowsReadDelta}\n`);
   } finally {
     rmSync(join(root, ".dev.vars"), { force: true });
   }
