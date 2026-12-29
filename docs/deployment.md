@@ -48,7 +48,18 @@ Operator steps for dialogue:
 1. Per machine opt in lives in `~/.agent-board/config.json` as `dialogue_enabled`. It defaults to `true` when absent. Set it to `false` on a machine that must never execute board commands; the daemon then refuses every command with the reason `dialogue_disabled`. The doctor output reports the flag.
 2. The daemon spawns the CLIs by name (`claude`, `codex`). A daemon running under systemd or launchd often has a PATH that lacks them. Set `AGENT_BOARD_CLAUDE_BIN` and `AGENT_BOARD_CODEX_BIN` to absolute paths in the daemon's service environment when needed.
 3. The assistant thread uses its own token, separate from the machine tokens and the MCP token. Create one token for the assistant. Put its SHA 256 hash in the Worker secret named `MUSE_TOKEN_SHA256`. Put the plain token only in the assistant's own token store. The assistant polls `GET /api/muse/inbox` for unanswered messages and answers with `POST /api/muse/reply`.
-4. Add Cloudflare Access bypass applications for the token authenticated dialogue paths, the same shape as the ingest, heartbeat, and MCP bypass applications: one for `/api/muse/inbox`, one for `/api/muse/reply`, and one covering `/api/commands/*` (the per command result endpoint). Without them, Access redirects the token calls before they reach the Worker. The board UI paths (`/api/sessions/:id/messages`, `/api/muse/messages`) stay behind the normal Access application; they are not bypassed.
+4. Add Cloudflare Access bypass applications for the token authenticated dialogue paths, the same shape as the ingest, heartbeat, and MCP bypass applications: one for `/api/muse/inbox`, one for `/api/muse/reply`, and one covering `/api/commands/*` (the per command result endpoint). Without them, Access redirects the token calls before they reach the Worker. The board UI paths (`/api/sessions/:id/messages`, `/api/muse/messages`, everything under `/api/t3`) stay behind the normal Access application; they are not bypassed.
+
+## Job queues, T3 Code and pull requests
+
+These three reports are off until a machine turns them on in `~/.agent-board/config.json`. See the README for the keys. Deploy the Worker first, then update the sender on each machine.
+
+- The reports go to `/api/ingest/queues`, `/api/ingest/t3` and `/api/ingest/pulls`. An Access application on `/api/ingest` with a Bypass policy covers the paths below it. A public path override with the exact pattern `/api/ingest` does not, so add `/api/ingest/*` in that case.
+- Never exempt `/api/t3` from Access. The board page posts instructions for agents to the paths below it.
+- A machine whose report is refused keeps its job history and tries again every 15 minutes.
+- A daemon under launchd or systemd often lacks the PATH of a login shell. Set `t3_bin` to the absolute path of `t3` when the board says T3 Code cannot be reached.
+- `t3_enabled` lets everyone who can open the board instruct agents on that machine. `dialogue_enabled: false` keeps the thread list and refuses the instructions.
+- An instruction is handed to `t3 thread` once. When the machine cannot tell whether T3 Code took it, the board says so and does not send it again. A reply is awaited for up to 12 hours.
 
 ## Windows probe
 

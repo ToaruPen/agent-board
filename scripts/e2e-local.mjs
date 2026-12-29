@@ -39,6 +39,25 @@ const fakeCodex = fakeCli(
   'process.stderr.write("thread-store conflict: session already has an active writer\\n");\nprocess.exitCode = 1;',
 );
 
+// Stands in for T3 Code. It logs every call and answers with one project and one finished thread.
+const t3Log = join(tmp, "t3-calls.jsonl");
+const fakeT3 = fakeCli(
+  "fake-t3",
+  `const { appendFileSync, readFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const stdin = args.at(-1) === "-" ? readFileSync(0, "utf8") : null;
+appendFileSync(${JSON.stringify(t3Log)}, JSON.stringify({ args, stdin }) + "\\n");
+const thread = {
+  activeRunId: null, latestRunId: "run-1", model: "demo-model", pendingRequestCount: 0,
+  projectId: "project-1", providerInstanceId: "demo", settled: false, status: "completed",
+  threadId: "thread-1", title: "T3 demo thread", updatedAt: new Date().toISOString(),
+};
+const reply = { list: [thread], start: { runId: "run-1", threadId: "thread-1" } }[args[1]] ?? {
+  error: null, messages: [{ role: "assistant", runId: "run-1", text: "目次を直しました。" }], thread,
+};
+process.stdout.write(JSON.stringify(reply));`,
+);
+
 function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
@@ -149,6 +168,132 @@ function daemon(extraEnv = {}) {
   });
 }
 
+// The long-running daemon reads queues and T3 Code; --once does not. Stops it once `done` holds.
+async function daemonUntil(done, message) {
+  const child = spawn("node", ["dist/src/sender/daemon.js"], {
+    cwd: root,
+    env: { ...process.env, AGENT_BOARD_HOME: home },
+    stdio: "ignore",
+  });
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!(await done())) {
+      assert(Date.now() < deadline, message);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } finally {
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGTERM");
+    await exited;
+  }
+}
+
+async function getJson(base, path) {
+  const response = await fetch(`${base}${path}`);
+  assert(response.ok, `get ${path} returned ${response.status}`);
+  return response.json();
+}
+
+// A synthetic queue: 11 of 14 long slots reserved, and a test that needs 5 has to wait.
+function enableQueueAndT3(endpoint) {
+  const queueDir = join(tmp, "queue");
+  const coresFile = join(tmp, "queue-cores");
+  for (const lane of ["long", "short"]) mkdirSync(join(queueDir, lane), { recursive: true });
+  writeFileSync(coresFile, "17");
+  const secret = `--${"tok"}en=not-for-the-board`;
+  const tickets = [
+    { cores: 5, started: Date.now() / 1000, what: `cargo build ${secret}`, who: "demo-a" },
+    { cores: 6, started: Date.now() / 1000, what: "capture /example/private", who: "demo-b" },
+    { cores: 5, started: null, what: "cargo test", who: "demo-a" },
+  ];
+  tickets.forEach((ticket, index) => {
+    writeFileSync(join(queueDir, "long", `00000000${index + 1}`), JSON.stringify(ticket));
+  });
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify({
+      endpoint,
+      machine_id: "machine-a",
+      queues: [{ adapter: "goccha-places", cores_file: coresFile, queue_dir: queueDir }],
+      t3_bin: fakeT3,
+      t3_enabled: true,
+      t3_projects: ["/example/demo-repo"],
+    }),
+  );
+}
+
+async function checkQueueAndT3(base) {
+  enableQueueAndT3(base);
+  await daemonUntil(async () => {
+    const [{ queues }, t3] = await Promise.all([
+      getJson(base, "/api/queues"),
+      getJson(base, "/api/t3"),
+    ]);
+    return queues.length === 1 && t3.threads.length === 1;
+  }, "the daemon should report the queue and the T3 thread");
+  const { queues } = await getJson(base, "/api/queues");
+  const long = queues[0].lanes.find((lane) => lane.id === "long");
+  assert(
+    long.reserved_slots === 11 && long.total_slots === 14 && long.waiting === 1,
+    `unexpected long lane ${JSON.stringify(long)}`,
+  );
+  const text = JSON.stringify(queues);
+  assert(!/not-for-the-board|private/.test(text), "a command line must not reach the board");
+
+  const instruction = "目次を直して $(exit 1)";
+  const chromium = findChromium();
+  if (chromium) {
+    const page = await openBrowser(chromium);
+    try {
+      await page.send("Page.navigate", { url: `${base}/` });
+      await page.until(`document.querySelector("#nav-jobs") !== null`, "the board should load");
+      await page.evaluate(`document.querySelector("#nav-jobs").click()`);
+      await page.until(
+        `document.querySelector("#main").textContent.includes("5枠必要、空き 3枠（短時間の空き 3枠は対象外）")`,
+        "the jobs page should explain why the test waits",
+      );
+      await page.evaluate(`document.querySelector("#nav-t3").click()`);
+      await page.until(
+        `document.querySelector("#main").textContent.includes("T3 demo thread")`,
+        "the T3 page should list the thread",
+      );
+      await page.evaluate(`(() => {
+        const form = document.querySelector("#main form.composer");
+        form.querySelector("textarea").value = ${JSON.stringify(instruction)};
+        form.requestSubmit();
+      })()`);
+      await page.until(
+        `document.querySelector("#main .msg .chip")?.textContent === "送信待ち"`,
+        "a new instruction should show as waiting to be sent",
+      );
+    } finally {
+      page.close();
+    }
+  } else {
+    const body = { body: instruction, machine_id: "machine-a", project_id: "project-1" };
+    const started = await post(base, "/api/t3/start", body);
+    assert(started.status === 201, `t3 start returned ${started.status}`);
+  }
+
+  const threadPath = "/api/t3/messages?machine=machine-a&thread=thread-1";
+  await daemonUntil(
+    async () => (await thread(base, threadPath)).some((message) => message.author === "agent"),
+    "the reply of the T3 thread should come back",
+  );
+  const talk = await thread(base, threadPath);
+  assert(
+    talk[0].status === "answered" && talk[1].body === "目次を直しました。",
+    "T3 reply mismatch",
+  );
+  const starts = readFileSync(t3Log, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((call) => call.args[1] === "start");
+  assert(starts.length === 1, `the instruction should start one thread, got ${starts.length}`);
+  assert(starts[0].stdin === instruction, "the instruction should arrive unchanged on stdin");
+}
+
 async function getSession(base, id) {
   const response = await fetch(`${base}/api/sessions/${id}`);
   assert(response.ok, `get session ${id} returned ${response.status}`);
@@ -198,18 +343,26 @@ async function sessionMessage(base, sessionId, messageId) {
 // repo takes no browser dependency. Without one the stage is skipped and says so.
 function findChromium() {
   if (process.env.AGENT_BOARD_CHROMIUM) return process.env.AGENT_BOARD_CHROMIUM;
-  const cache = join(homedir(), ".cache", "ms-playwright");
-  if (!existsSync(cache)) return null;
-  const dirs = readdirSync(cache).filter((dir) => dir.startsWith("chromium-"));
-  for (const dir of dirs.sort().reverse()) {
-    const bin = join(cache, dir, "chrome-linux64", "chrome");
-    if (existsSync(bin)) return bin;
+  const caches = [
+    join(homedir(), ".cache", "ms-playwright"),
+    join(homedir(), "Library", "Caches", "ms-playwright"),
+  ];
+  const names = new Set(["chrome", "chrome-headless-shell"]);
+  for (const cache of caches.filter((dir) => existsSync(dir))) {
+    const builds = readdirSync(cache).filter((dir) => /^chromium(_headless_shell)?-/.test(dir));
+    for (const build of builds.sort().reverse()) {
+      for (const platform of readdirSync(join(cache, build))) {
+        if (!platform.startsWith("chrome-")) continue;
+        const found = readdirSync(join(cache, build, platform)).find((file) => names.has(file));
+        if (found) return join(cache, build, platform, found);
+      }
+    }
   }
   return null;
 }
 
 async function openBrowser(bin) {
-  const profile = join(tmp, "chromium-profile");
+  const profile = mkdtempSync(join(tmp, "chromium-"));
   const proc = spawn(
     bin,
     [
@@ -275,65 +428,102 @@ async function openBrowser(bin) {
   return { close, evaluate, send, until };
 }
 
-async function checkMobileBoard(base) {
-  const bin = findChromium();
-  if (!bin) {
-    process.stdout.write(
-      "stage mobile-board skipped: no Chromium found (set AGENT_BOARD_CHROMIUM)\n",
-    );
-    return;
-  }
-  const page = await openBrowser(bin);
-  try {
-    await page.send("Emulation.setDeviceMetricsOverride", {
-      deviceScaleFactor: 2,
-      height: 844,
-      mobile: true,
-      width: 390,
-    });
-    await page.send("Page.navigate", { url: `${base}/` });
-    await page.until(
-      "document.querySelector('.wait .row') !== null",
-      "390px: the waiting session should appear in the list",
-    );
-    assert(
-      await page.evaluate(`document.body.dataset.pane === "list"
+// `change` makes the board move while the page is open.
+async function checkDesktopBoard(page, base, change) {
+  await page.send("Emulation.setDeviceMetricsOverride", {
+    deviceScaleFactor: 1,
+    height: 900,
+    mobile: false,
+    width: 1280,
+  });
+  await page.send("Page.navigate", { url: `${base}/` });
+  await page.until(
+    "document.querySelector('.hero') !== null && document.querySelector('.ag.is-att') !== null",
+    "1280px: the overview should show the waiting agent",
+  );
+  assert(
+    await page.evaluate(`document.querySelector(".hero-v").textContent === "0"
+      && document.querySelector(".hero-c .is-att dd").textContent === "1"
+      && document.querySelector(".ag.is-att").textContent.includes("待ち時間")
+      && document.querySelector(".ag.is-att").textContent.includes("最後の動き")`),
+    "1280px: a waiting agent counts as waiting, not as working, and shows both times",
+  );
+  await page.evaluate(
+    `window.kept = document.querySelector("#main .ag.is-att"); window.kept.focus()`,
+  );
+  await change();
+  await page.until(
+    `document.querySelector(".hero-v").textContent === "1"`,
+    "1280px: a new working agent should raise the count without a reload",
+  );
+  assert(
+    await page.evaluate("document.activeElement === window.kept && window.kept.isConnected"),
+    "1280px: a live update should keep the focused row",
+  );
+  await page.evaluate(`document.querySelector("#nav-history").click()`);
+  await page.until(
+    `document.querySelector("#main .tl .tb.is-open") !== null`,
+    "1280px: the history should draw the open run",
+  );
+}
+
+async function checkHistory(base) {
+  const response = await fetch(`${base}/api/runs?session_id=claude-demo-1`);
+  assert(response.ok, `get runs returned ${response.status}`);
+  const { runs } = await response.json();
+  assert(runs.length === 1, `one turn should leave one run, got ${runs.length}`);
+  assert(runs[0].outcome === "completed", `the run should be completed, got ${runs[0].outcome}`);
+  assert(runs[0].start_basis === "prompt", "the run start should come from the prompt");
+  assert(runs[0].waits.length === 1 && runs[0].waits[0].until, "the wait should be closed");
+}
+
+async function checkMobileBoard(page, base) {
+  await page.send("Emulation.setDeviceMetricsOverride", {
+    deviceScaleFactor: 2,
+    height: 844,
+    mobile: true,
+    width: 390,
+  });
+  await page.send("Page.navigate", { url: `${base}/` });
+  await page.until(
+    "document.querySelector('.wait .row') !== null",
+    "390px: the waiting session should appear in the list",
+  );
+  assert(
+    await page.evaluate(`document.body.dataset.pane === "list"
         && getComputedStyle(document.querySelector(".main")).display === "none"
         && document.querySelector("#wait-h").textContent.includes("対応待ち")
         && document.querySelector("#wait-h").getBoundingClientRect().top
           < document.querySelector("#nav-over").getBoundingClientRect().top
         && document.querySelector(".wait .row").textContent.includes("承認待ち")`),
-      "390px: the list is the home screen with 対応待ち first",
-    );
-    const noSideways = `[document.documentElement, document.querySelector(".side"), document.querySelector(".main")]
+    "390px: the list is the home screen with 対応待ち first",
+  );
+  const noSideways = `[document.documentElement, document.querySelector(".side"), document.querySelector(".main")]
       .every((el) => el.scrollWidth <= el.clientWidth)`;
-    assert(await page.evaluate(noSideways), "390px: the list should not scroll sideways");
-    await page.evaluate(`document.querySelector(".wait .row").click()`);
-    await page.until(
-      `document.body.dataset.pane === "main" && document.querySelector(".d-title") !== null`,
-      "390px: tapping a session should open its detail",
-    );
-    assert(
-      await page.evaluate(`getComputedStyle(document.querySelector(".side")).display === "none"
+  assert(await page.evaluate(noSideways), "390px: the list should not scroll sideways");
+  await page.evaluate(`document.querySelector(".wait .row").click()`);
+  await page.until(
+    `document.body.dataset.pane === "main" && document.querySelector(".d-title") !== null`,
+    "390px: tapping a session should open its detail",
+  );
+  assert(
+    await page.evaluate(`getComputedStyle(document.querySelector(".side")).display === "none"
         && document.querySelector(".back").getBoundingClientRect().height >= 44`),
-      "390px: the detail should fill the screen and offer a 44px back control",
-    );
-    assert(await page.evaluate(noSideways), "390px: the detail should not scroll sideways");
-    await page.evaluate(`document.querySelector(".back").click()`);
-    await page.until(
-      `document.body.dataset.pane === "list" && document.querySelector(".wait .row").offsetParent !== null`,
-      "390px: the back control should return to the list",
-    );
-    await page.evaluate(`document.querySelector(".wait .row").click()`);
-    await page.until(`document.body.dataset.pane === "main"`, "390px: reopening should work");
-    await page.evaluate("setTimeout(() => history.back(), 0)");
-    await page.until(
-      `document.body.dataset.pane === "list"`,
-      "390px: the browser back should return to the list",
-    );
-  } finally {
-    page.close();
-  }
+    "390px: the detail should fill the screen and offer a 44px back control",
+  );
+  assert(await page.evaluate(noSideways), "390px: the detail should not scroll sideways");
+  await page.evaluate(`document.querySelector(".back").click()`);
+  await page.until(
+    `document.body.dataset.pane === "list" && document.querySelector(".wait .row").offsetParent !== null`,
+    "390px: the back control should return to the list",
+  );
+  await page.evaluate(`document.querySelector(".wait .row").click()`);
+  await page.until(`document.body.dataset.pane === "main"`, "390px: reopening should work");
+  await page.evaluate("setTimeout(() => history.back(), 0)");
+  await page.until(
+    `document.body.dataset.pane === "list"`,
+    "390px: the browser back should return to the list",
+  );
 }
 
 const stage = (name) => process.stdout.write(`stage ${name}\n`);
@@ -371,7 +561,7 @@ try {
     assert(page.ok, "board page should load");
     const pageText = await page.text();
     assert(pageText.includes("Agent Board"), "board page should contain the title");
-    for (const marker of ["対応待ち", "プロジェクト", "Muse への相談", 'id="theme"']) {
+    for (const marker of ["対応待ち", "プロジェクト", "T3 Code", 'id="theme"']) {
       assert(pageText.includes(marker), `board page should contain the v2 shell marker ${marker}`);
     }
     const appJs = await fetch(`${base}/app.js`);
@@ -436,8 +626,27 @@ try {
       "websocket should carry the permission row",
     );
 
-    stage("mobile-board");
-    await checkMobileBoard(base);
+    const chromium = findChromium();
+    if (chromium) {
+      const browser = await openBrowser(chromium);
+      try {
+        stage("mobile-board");
+        await checkMobileBoard(browser, base);
+        stage("desktop-board");
+        await checkDesktopBoard(browser, base, async () => {
+          hook({
+            hook_event_name: "UserPromptSubmit",
+            prompt: "Second task",
+            session_id: "live-1",
+          });
+          daemon();
+        });
+      } finally {
+        browser.close();
+      }
+    } else {
+      process.stdout.write("browser stages skipped: no Chromium (set AGENT_BOARD_CHROMIUM)\n");
+    }
 
     stage("drive-stop");
     for (const event of byName("PostToolUse")) hook(event);
@@ -452,6 +661,9 @@ try {
     daemon();
     session = await getSession(base, "claude-demo-1");
     assert(session.lifecycle === "ended", "session end should set ended");
+
+    stage("history");
+    await checkHistory(base);
 
     stage("mcp");
     const init = await mcp(base, "initialize", { protocolVersion: "2025-03-26" });
@@ -561,6 +773,9 @@ try {
       ),
       "the Muse reply should be in the thread",
     );
+
+    stage("queue-and-t3");
+    await checkQueueAndT3(base);
 
     stage("outage-stop-worker");
     await stopWorker();

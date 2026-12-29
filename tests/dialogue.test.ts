@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { PendingCommand } from "../src/shared/dialogue.js";
+import { type CliRunner, SessionActivityTracker, executeCommand } from "../src/sender/dialogue.js";
+import type { SessionPendingCommand } from "../src/shared/dialogue.js";
 import type { EventEnvelope } from "../src/shared/envelope.js";
 import { MESSAGE_LIMIT } from "../src/shared/limits.js";
 import { PERF } from "../src/shared/perf.js";
-import { type CliRunner, executeCommand, SessionActivityTracker } from "../src/sender/dialogue.js";
 import { BoardService, MemoryBoardBackend } from "../src/worker/store.js";
 
 const T0 = "2026-01-01T00:00:00.000Z";
@@ -234,6 +234,12 @@ test("the activity tracker vetoes only sessions it knows are mid turn", () => {
   assert.equal(tracker.isSafe("session-1"), true);
   tracker.observe(envelope("PreToolUse", { session_id: "session-2" }));
   assert.equal(tracker.isSafe("session-2"), false);
+  tracker.observe(envelope("SessionStart", { session_id: "session-2", source: "compact" }));
+  assert.equal(tracker.isSafe("session-2"), false);
+  tracker.observe(envelope("Interrupt", { session_id: "session-2" }));
+  assert.equal(tracker.isSafe("session-2"), true);
+  tracker.observe(envelope("PreToolUse", { agent_id: "sub-1", session_id: "session-2" }));
+  assert.equal(tracker.isSafe("session-2"), true);
   tracker.observe(envelope("SessionEnd", { session_id: "session-2" }));
   assert.equal(tracker.isSafe("session-2"), true);
   const restored = SessionActivityTracker.fromJSON(JSON.parse(JSON.stringify(tracker)));
@@ -241,7 +247,7 @@ test("the activity tracker vetoes only sessions it knows are mid turn", () => {
   assert.equal(restored.isSafe("session-2"), true);
 });
 
-function command(cli: PendingCommand["cli"]): PendingCommand {
+function command(cli: SessionPendingCommand["cli"]): SessionPendingCommand {
   return {
     body: "進捗を一文で教えて",
     cli,

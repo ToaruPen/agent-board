@@ -1,7 +1,7 @@
+import { join } from "node:path";
 import { loadConfig, senderHome } from "./config.js";
 import { payloadToEnvelope } from "./payload.js";
 import { appendEnvelope } from "./spool.js";
-import { join } from "node:path";
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -16,7 +16,7 @@ async function main(): Promise<void> {
     const text = await readStdin();
     if (!text.trim()) return;
     const raw: unknown = JSON.parse(text);
-    const envelope = payloadToEnvelope(raw);
+    const envelope = payloadToEnvelope(raw, "unknown", undefined, undefined, { env: process.env });
     let spoolDir = join(senderHome(), "spool");
     try {
       spoolDir = loadConfig().spoolDir;

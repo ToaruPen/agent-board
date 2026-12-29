@@ -1,15 +1,18 @@
-import { existsSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { CommandResult, PendingCommand } from "../shared/dialogue.js";
+import type { CommandResult, PendingCommand, SessionPendingCommand } from "../shared/dialogue.js";
 import type { EventEnvelope } from "../shared/envelope.js";
 import { parseEnvelope } from "../shared/envelope.js";
 import { log } from "../shared/logger.js";
 import { isMainModule } from "../shared/main-module.js";
-import { isStateChanging } from "../shared/normalizer.js";
+import type { PostOrder } from "../shared/normalizer.js";
 import { PERF } from "../shared/perf.js";
-import { loadConfig, loadToken, type SenderConfig } from "./config.js";
-import { executeCommand, SessionActivityTracker } from "./dialogue.js";
+import { type SenderConfig, loadConfig, loadToken } from "./config.js";
+import { SessionActivityTracker, executeCommand } from "./dialogue.js";
+import { type GithubPollerOptions, GithubPrPoller } from "./github.js";
 import { SENDER_VERSION } from "./payload.js";
+import { QueueMonitor, type QueueMonitorOptions } from "./queue.js";
 import {
   appendDeadLetter,
   appendEnvelope,
@@ -19,13 +22,17 @@ import {
   listSpoolFiles,
   spoolStats,
 } from "./spool.js";
+import { T3Manager, type T3ManagerOptions } from "./t3.js";
 
 export interface DaemonOptions {
   coalesceMs?: number;
   fetchFn?: typeof fetch;
+  githubOptions?: GithubPollerOptions;
   maxAttempts?: number;
+  queueOptions?: QueueMonitorOptions;
   retryBaseMs?: number;
   retryMaxMs?: number;
+  t3Options?: T3ManagerOptions;
 }
 
 export interface FlushStats {
@@ -50,10 +57,15 @@ export function coalesceEnvelopes(events: EventEnvelope[]): EventEnvelope[] {
   const output: EventEnvelope[] = [];
   for (const event of events) {
     if (!isToolPulse(event)) {
+      // Never coalesce later tool pulses backwards across a state-changing or input-wait event.
+      const prefix = `${event.session_id}\0`;
+      for (const key of [...merged.keys()]) {
+        if (key.startsWith(prefix)) merged.delete(key);
+      }
       output.push(event);
       continue;
     }
-    const key = `${event.session_id}\0${event.agent_id ?? ""}\0${event.agent_type ?? ""}`;
+    const key = `${event.session_id}\0${event.agent_id ?? ""}\0${event.agent_type ?? ""}\0${event.turn_id ?? ""}`;
     const prior = merged.get(key);
     if (!prior) {
       const copy = { ...event, pulse_count: event.pulse_count ?? 1 };
@@ -150,15 +162,37 @@ function parseCommands(value: unknown): PendingCommand[] {
   const commands: PendingCommand[] = [];
   for (const item of raw) {
     if (typeof item !== "object" || item === null) continue;
-    const { body, cli, cwd, message_id, session_id } = item as Record<string, unknown>;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.body !== "string" || typeof rec.message_id !== "string") continue;
+    if (rec.kind === "t3_send") {
+      if (typeof rec.thread_id === "string") {
+        commands.push({
+          body: rec.body,
+          kind: "t3_send",
+          message_id: rec.message_id,
+          thread_id: rec.thread_id,
+        });
+      }
+      continue;
+    }
+    if (rec.kind === "t3_start") {
+      if (typeof rec.project_id === "string") {
+        commands.push({
+          body: rec.body,
+          kind: "t3_start",
+          message_id: rec.message_id,
+          project_id: rec.project_id,
+        });
+      }
+      continue;
+    }
+    const { body, cli, cwd, message_id, session_id } = rec;
     if (
-      typeof body === "string" &&
       (cli === "claude-code" || cli === "codex") &&
       typeof cwd === "string" &&
-      typeof message_id === "string" &&
       typeof session_id === "string"
     ) {
-      commands.push({ body, cli, cwd, message_id, session_id });
+      commands.push({ body, cli, cwd, kind: "session", message_id, session_id });
     }
   }
   return commands;
@@ -170,10 +204,16 @@ export class DaemonRunner {
   private readonly config: SenderConfig;
   private readonly fetchFn: typeof fetch;
   private readonly maxAttempts: number;
+  private readonly stream: string = randomUUID();
+  private postSeq = 0;
   private pending: EventEnvelope[] = [];
   private pendingSince = 0;
   private readonly activeClaims = new Set<string>();
   private readonly inFlightSessions = new Set<string>();
+  private readonly t3Chains = new Map<string, Promise<void>>();
+  private readonly githubPoller: GithubPrPoller;
+  private readonly queueMonitor: QueueMonitor;
+  private readonly t3Manager: T3Manager;
   private readonly tracker: SessionActivityTracker;
   private trackerDirty = false;
   readonly stats: FlushStats = { batches: 0, deadLettered: 0, eventsSent: 0, requests: 0 };
@@ -186,6 +226,24 @@ export class DaemonRunner {
     this.retryMaxMs = options.retryMaxMs ?? PERF.retryMaxMs;
     this.coalesceMs = options.coalesceMs ?? PERF.toolCoalesceMs;
     this.tracker = loadTracker(config);
+    this.githubPoller = new GithubPrPoller(config, options.githubOptions);
+    this.queueMonitor = new QueueMonitor(config, {
+      fetchFn: this.fetchFn,
+      nextPostOrder: () => this.nextPostOrder(),
+      ...options.queueOptions,
+    });
+    this.t3Manager = new T3Manager(config, {
+      fetchFn: this.fetchFn,
+      nextPostOrder: () => this.nextPostOrder(),
+      reportResult: (messageId, result, reportOptions) =>
+        this.reportResultDetailed(messageId, result, reportOptions),
+      ...options.t3Options,
+    });
+  }
+
+  private nextPostOrder(): PostOrder {
+    this.postSeq += 1;
+    return { seq: this.postSeq, stream: this.stream };
   }
 
   private readonly retryBaseMs: number;
@@ -199,6 +257,8 @@ export class DaemonRunner {
       try {
         const envelope = parseEnvelope(JSON.parse(line));
         if (this.tracker.observe(envelope)) this.trackerDirty = true;
+        this.githubPoller.observe(envelope);
+        this.t3Manager.observeEnvelope(envelope);
         events.push(envelope);
       } catch {
         poison.push(line);
@@ -246,8 +306,14 @@ export class DaemonRunner {
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       this.stats.requests += 1;
       try {
+        const order = this.nextPostOrder();
         const response = await this.fetchFn(`${this.config.endpoint}/api/ingest`, {
-          body: JSON.stringify({ events }),
+          body: JSON.stringify({
+            events,
+            sent_at: new Date().toISOString(),
+            seq: order.seq,
+            stream: order.stream,
+          }),
           headers: {
             authorization: `Bearer ${token}`,
             "content-type": "application/json",
@@ -308,7 +374,7 @@ export class DaemonRunner {
         this.pending.push(event);
         continue;
       }
-      if (isStateChanging(event.event_name) || event.event_name === "SpoolDropped") {
+      if (this.pending.length) {
         const merged = coalesceEnvelopes(this.pending);
         this.pending = [];
         await this.send([...merged, event]);
@@ -346,28 +412,90 @@ export class DaemonRunner {
     return this.stats;
   }
 
-  async heartbeat(): Promise<{ commands: PendingCommand[]; ok: boolean }> {
+  enabledFeatures(): string[] {
+    const features: string[] = [];
+    if (this.config.githubEnabled) features.push("github");
+    if (this.queueMonitor.hasAdapters()) features.push("queues");
+    if (this.config.t3Enabled) features.push("t3");
+    return features;
+  }
+
+  hasQueueMonitor(): boolean {
+    return this.queueMonitor.hasAdapters();
+  }
+
+  async pollQueuesOnce(nowMs?: number): Promise<{ nextDelayMs: number; posted: boolean }> {
+    const outcome = await this.queueMonitor.pollOnce(nowMs);
+    return { nextDelayMs: this.queueMonitor.nextPollDelayMs(), posted: outcome.posted };
+  }
+
+  async pollT3Once(nowMs?: number): Promise<{ posted: boolean }> {
+    const outcome = await this.t3Manager.pollOnce(nowMs);
+    return { posted: outcome.posted };
+  }
+
+  // `askedMs` is taken before the request, because the machine can sleep while the answer is on its
+  // way.
+  async heartbeat(): Promise<{ askedMs: number; commands: PendingCommand[]; ok: boolean }> {
+    const askedMs = Date.now();
     try {
       const token = loadToken(this.config);
       const depth = spoolStats(this.config.spoolDir).lines + this.pending.length;
+      const order = this.nextPostOrder();
       const response = await this.fetchFn(`${this.config.endpoint}/api/heartbeat`, {
         body: JSON.stringify({
+          features: this.enabledFeatures(),
           sender_version: SENDER_VERSION,
+          sent_at: new Date().toISOString(),
+          seq: order.seq,
           spool_depth: depth,
+          stream: order.stream,
         }),
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         method: "POST",
       });
-      if (!response.ok) return { commands: [], ok: false };
+      if (!response.ok) return { askedMs, commands: [], ok: false };
       const body: unknown = await response.json().catch(() => null);
-      return { commands: parseCommands(body), ok: true };
+      return { askedMs, commands: parseCommands(body), ok: true };
     } catch (error) {
       log("warn", "heartbeat failed", { error: String(error) });
-      return { commands: [], ok: false };
+      return { askedMs, commands: [], ok: false };
     }
   }
 
-  async reportResult(messageId: string, result: CommandResult): Promise<void> {
+  async pollAndPostPulls(nowMs = Date.now()): Promise<number> {
+    if (!this.config.githubEnabled) return 0;
+    const pulls = await this.githubPoller.pollOnce(nowMs);
+    if (!pulls.length) return 0;
+    try {
+      const token = loadToken(this.config);
+      const response = await this.fetchFn(`${this.config.endpoint}/api/ingest/pulls`, {
+        body: JSON.stringify({ pulls }),
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        method: "POST",
+        redirect: "manual",
+      });
+      if (!response.ok) {
+        log("warn", "pulls report rejected", { status: response.status });
+        return 0;
+      }
+      return pulls.length;
+    } catch (error) {
+      log("warn", "pulls report failed", { error: String(error) });
+      return 0;
+    }
+  }
+
+  private async reportResultDetailed(
+    messageId: string,
+    result: CommandResult,
+    options?: { timeoutMs?: number },
+  ): Promise<"ok" | "refused" | "retry"> {
+    const controller = options?.timeoutMs !== undefined ? new AbortController() : null;
+    const timer =
+      controller && options?.timeoutMs !== undefined
+        ? setTimeout(() => controller.abort(), options.timeoutMs)
+        : null;
     try {
       const token = loadToken(this.config);
       const response = await this.fetchFn(
@@ -376,32 +504,78 @@ export class DaemonRunner {
           body: JSON.stringify(result),
           headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
           method: "POST",
+          redirect: "manual",
+          ...(controller ? { signal: controller.signal } : {}),
         },
       );
-      if (!response.ok) {
-        log("warn", "command result rejected", { message_id: messageId, status: response.status });
+      if (response.ok) return "ok";
+      log("warn", "command result rejected", { message_id: messageId, status: response.status });
+      if (
+        response.status >= 400 &&
+        response.status < 500 &&
+        ![401, 403, 408, 429].includes(response.status)
+      ) {
+        return "refused";
       }
+      return "retry";
     } catch (error) {
       log("warn", "command result failed", { error: String(error), message_id: messageId });
+      return "retry";
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
-  async processCommands(commands: PendingCommand[]): Promise<void> {
+  // False when the Worker did not take the result and sending it again could still succeed.
+  async reportResult(
+    messageId: string,
+    result: CommandResult,
+    options?: { timeoutMs?: number },
+  ): Promise<boolean> {
+    return (await this.reportResultDetailed(messageId, result, options)) !== "retry";
+  }
+
+  // T3 Code takes an instruction in moments, so those never wait behind a resumed CLI turn.
+  // Commands targeting the same T3 thread are serialized so two instructions never race.
+  async processCommands(commands: PendingCommand[], askedMs = Date.now()): Promise<void> {
+    const sessions: SessionPendingCommand[] = [];
+    const t3: Array<Promise<void>> = [];
     for (const command of commands) {
+      if (command.kind === "t3_send" || command.kind === "t3_start") {
+        const key =
+          command.kind === "t3_send"
+            ? `thread:${command.thread_id}`
+            : `start:${command.project_id}`;
+        const prev = this.t3Chains.get(key) ?? Promise.resolve();
+        const next = prev.then(() =>
+          this.guarded(command.message_id, () => this.t3Manager.executeCommand(command, askedMs)),
+        );
+        const settled = next.finally(() => {
+          if (this.t3Chains.get(key) === settled) this.t3Chains.delete(key);
+        });
+        this.t3Chains.set(key, settled);
+        t3.push(settled);
+      } else sessions.push(command);
+    }
+    for (const command of sessions) {
       if (this.inFlightSessions.has(command.session_id)) continue;
       this.inFlightSessions.add(command.session_id);
-      try {
-        await this.runCommand(command);
-      } catch (error) {
-        log("warn", "command execution failed", { error: String(error) });
-        await this.reportResult(command.message_id, { reason: "daemon_error", status: "failed" });
-      } finally {
-        this.inFlightSessions.delete(command.session_id);
-      }
+      await this.guarded(command.message_id, () => this.runCommand(command));
+      this.inFlightSessions.delete(command.session_id);
+    }
+    await Promise.all(t3);
+  }
+
+  private async guarded(messageId: string, run: () => Promise<void>): Promise<void> {
+    try {
+      await run();
+    } catch (error) {
+      log("warn", "command execution failed", { error: String(error) });
+      await this.reportResult(messageId, { reason: "daemon_error", status: "failed" });
     }
   }
 
-  private async runCommand(command: PendingCommand): Promise<void> {
+  private async runCommand(command: SessionPendingCommand): Promise<void> {
     if (!this.config.dialogueEnabled) {
       await this.reportResult(command.message_id, {
         reason: "dialogue_disabled",
@@ -442,8 +616,8 @@ async function main(): Promise<void> {
   });
   if (once) {
     await runner.flushAll();
-    const { commands } = await runner.heartbeat();
-    await runner.processCommands(commands);
+    const { askedMs, commands } = await runner.heartbeat();
+    await runner.processCommands(commands, askedMs);
     return;
   }
   const pollMs: number = PERF.daemonPollMs;
@@ -458,18 +632,49 @@ async function main(): Promise<void> {
     }
   };
   const beat = async () => {
-    const { commands } = await runner.heartbeat();
-    if (commands.length) void runner.processCommands(commands);
+    const { askedMs, commands } = await runner.heartbeat();
+    if (commands.length) void runner.processCommands(commands, askedMs);
+  };
+  const pollGithub = () => {
+    void runner.pollAndPostPulls();
+  };
+  const pollT3 = () => {
+    void runner.pollT3Once();
+  };
+  let stopped = false;
+  let queueTimer: NodeJS.Timeout | null = null;
+  const scheduleQueuePoll = (delayMs: number) => {
+    if (stopped || !runner.hasQueueMonitor()) return;
+    queueTimer = setTimeout(async () => {
+      try {
+        const outcome = await runner.pollQueuesOnce();
+        scheduleQueuePoll(outcome.nextDelayMs);
+      } catch (error) {
+        log("warn", "queue poll failed", { error: String(error) });
+        scheduleQueuePoll(PERF.queueIdlePollMs);
+      }
+    }, delayMs);
   };
   await tick();
   await beat();
+  if (config.githubEnabled) pollGithub();
+  if (config.t3Enabled) pollT3();
+  if (runner.hasQueueMonitor()) scheduleQueuePoll(0);
   const watcher = existsSync(config.spoolDir) ? watch(config.spoolDir, () => void tick()) : null;
   const poll = setInterval(() => void tick(), pollMs);
   const heartbeat = setInterval(() => void beat(), PERF.heartbeatIntervalMs);
+  const githubTimer = config.githubEnabled
+    ? setInterval(pollGithub, PERF.githubPollIntervalMs)
+    : null;
+  const t3Timer = config.t3Enabled ? setInterval(pollT3, PERF.t3PollIntervalMs) : null;
   const stop = () => {
+    stopped = true;
     watcher?.close();
     clearInterval(poll);
     clearInterval(heartbeat);
+    if (githubTimer) clearInterval(githubTimer);
+    if (t3Timer) clearInterval(t3Timer);
+    if (queueTimer) clearTimeout(queueTimer);
     void runner.flushAll().finally(() => process.exit(0));
   };
   process.on("SIGINT", stop);

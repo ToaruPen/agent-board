@@ -18,6 +18,21 @@ This project treats cost as a bounded systems problem. Every hot path has a nume
 | Events per session in the Durable Object | `eventsPerSessionCap` | 200 |
 | Events in total | `eventsGlobalCap` | 10,000 |
 | Session rows in total | `sessionsGlobalCap` | 1,000 |
+| Ended sessions in board snapshot | `boardEndedCap` | 100 |
+| Runs per session | `runsPerSessionCap` | 50 |
+| Runs in total | `runsGlobalCap` | 5,000 |
+| Runs read API default / max limit | `runsDefaultLimit` / `runsMaxLimit` | 200 / 500 |
+| Pull request rows in total | `pullsGlobalCap` | 200 |
+| GitHub PR poll interval | `githubPollIntervalMs` | 120,000 ms |
+| GitHub PR poll timeout | `githubExecTimeoutMs` | 10,000 ms |
+| GitHub PR targets per poll | `githubMaxTargets` | 10 |
+| Queue poll cadence (active / idle) | `queueActivePollMs` / `queueIdlePollMs` | 2,000 ms / 10,000 ms |
+| Queue keepalive interval | `queueKeepaliveMs` | 60,000 ms |
+| Queue snapshot job cap | `queueSnapshotJobCap` | 100 |
+| Queue job history global cap | `queueJobsGlobalCap` | 50,000 |
+| Queue sources global cap | `queueSourcesGlobalCap` | 100 |
+| T3 poll interval | `t3PollIntervalMs` | 60,000 ms |
+| T3 project / thread / show / source caps | `t3MaxProjects` / `t3MaxThreadsPerMachine` / `t3MaxShowsPerPoll` / `t3SourcesGlobalCap` | 20 / 200 / 15 / 100 |
 | Last seen session write throttle | `lastSeenWriteThrottleMs` | 30,000 ms |
 | Heartbeat interval | `heartbeatIntervalMs` | 60,000 ms |
 | Heartbeat write throttle | `heartbeatWriteThrottleMs` | 30,000 ms |
@@ -44,10 +59,14 @@ This project treats cost as a bounded systems problem. Every hot path has a nume
 - State changing events flush pending tool pulses first and then flush at once.
 - The Durable Object writes a session row once per changed session per ingest batch.
 - A session row does not change only because time passed. A last seen update writes at most once per 30 seconds per session.
-- WebSocket messages go out only for changed session rows and for machine online/offline transitions. A machine row is pushed only when its heartbeat recency crosses 120 seconds, detected on heartbeat and ingest traffic and by a Durable Object alarm. There is no per heartbeat broadcast and no periodic full board broadcast.
+- WebSocket messages go out only for changed session rows, machine online/offline or spool empty/non-empty transitions, changed pulls/queues/T3 reports, and compact `{ "type": "observed" }` freshness updates when a queue or T3 report advances only its observation time (without carrying jobs, threads, or consuming `board_seq`). A machine row is pushed when its heartbeat recency crosses 120 seconds (detected on heartbeat and ingest traffic and by a Durable Object alarm), when its enabled features change, or when its spool crosses between empty and non-empty (including during the 30-second heartbeat write throttle). There is no per heartbeat broadcast and no periodic full board broadcast.
 - The board page opens one WebSocket. It refetches only after a sequence gap. Its one second timer updates elapsed text in the page and makes no network request.
 - MCP and read API calls use bounded limits. Session reads use the session primary key. Session lists use the machine and time index.
-- Retention pruning deletes rows. It does not hide them.
+- Retention pruning deletes rows across all lifecycles by age (and prunes runs, queue sources/jobs/coverage, T3 sources/threads, and terminal dialogue messages on the same 30-day session retention schedule). It does not hide rows or fake `"ended"`. Pending dialogue deadlines (expiry and running timeouts) are also swept from the Durable Object alarm and retention prune without requiring a machine heartbeat.
+- Cap enforcement uses SQLite `AFTER INSERT` / `AFTER DELETE` triggers on `events`, `runs`, `sessions`, and `queue_jobs` that maintain counts in `meta` and `session_stats`, paired with indexed ascending range deletes (`ORDER BY ... ASC LIMIT excess`) instead of `COUNT(*)` and `NOT IN` table scans. Because triggers live in SQLite, writes or deletes from an older Worker during a rollback keep the counts accurate too, and a normal Durable Object wake reads 1 row (`counter_triggers_v1`). At full caps (10,000 events, 5,000 runs, 1,000 sessions), ingest work scales with the batch size (`O(excess)`) rather than the table size (`O(N)`).
+- Queue wait statistics aggregate directly over the covering index `queue_jobs_stats (sort_at, machine_id, source_id, lane, outcome, wait_ms)` for the exact `[from, to]` window (no hourly rounding or rollup double-counting). Rows are retained for 30 days up to a hard cap of 50,000 (`truncated_before` is reported when the cap evicts rows inside a requested window), and large queries (`>= 1,000` rows) are cached for 10 seconds (invalidated on queue writes or prune).
+- T3 thread diffing compares the sender's raw timestamps so network latency jitter does not trigger spurious `t3_threads` writes, POSTs whose `sent_at` differs from receive time by more than 24 hours are acknowledged and dropped, and per-machine clock alignment tracks the smallest `received_at - sent_at` in a 10-minute window alongside the daemon's `(stream, seq, sent_at)` sequence (persisting `machine_clocks` on >=500 ms changes, 5-minute window rotations, stream changes, or clock step-backs rather than per heartbeat).
+- The WebSocket snapshot carries every active session (bounded by `sessionsGlobalCap`) plus the newest 100 ended sessions (`boardEndedCap`). Live updates broadcast only the `N` sessions changed in a batch (`N x C` WebSocket messages).
 - The default logger level is warn. Tool pulses do not log per event.
 
 ## Cost model
@@ -114,12 +133,48 @@ The real cost of a delivered command is not Cloudflare operations. It is one CLI
 
 ## Measured proof
 
-`npm run perf` runs the local proof. It fires 200 rapid tool pulses through the compiled hook and daemon into the local Worker. It reports hook latency percentiles, ingest request count, Durable Object session writes, event writes, broadcasts, and spool and event window checks. `just check` also covers coalescing, batching, write on change, throttling, spool caps, and event ring caps in unit tests.
+`npm run perf` runs the local proof. It fires 200 rapid tool pulses through the compiled hook and daemon into the local Worker. It reports hook latency percentiles, ingest request count, Durable Object session writes, event writes, broadcasts, `sqlRowsRead`, and spool and event window checks. `just check` also covers coalescing, batching, write on change, throttling, spool caps, event ring caps, run caps, 1,000-session snapshots, and bounded broadcasts in unit tests.
 
-Measured on the reference VM on 2026-11-15. This VM has 1.5 shared CPUs, so treat the latency numbers as a slow machine bound, not as a promise for a desktop.
+### Durable Object SQLite `rowsRead` at full caps (before vs after)
+
+Measured in local `workerd` Durable Object SQLite (`SqlStorageCursor.rowsRead` via Miniflare) at full caps: 10,000 stored events (50 sessions x 200), 1,000 stored sessions (500 active, 500 ended), and 5,000 stored runs (100 sessions x 50).
+
+Workload: 1 ingest batch of 10 events across 5 touched sessions closing 5 runs:
+
+- Before (`COUNT(*)` x2 + `NOT IN` scan per session and globally + `OFFSET 5000` on runs): **148,615 rows read** per ingest batch.
+- After (SQLite triggers maintaining `meta` + `session_stats` counters + indexed ascending range deletes): **306 rows read** per ingest batch (~485x reduction); normal Durable Object wake reads **1 row** (`counter_triggers_v1`).
+- Single-event, single-session ingest at full caps after optimization: **27 rows read**.
+
+### Queue statistics SQL aggregate `rowsRead` at 50,000 rows (`workerd`)
+
+Measured in local `workerd` Durable Object SQLite (`SqlStorageCursor.rowsRead` via Miniflare) with 50,000 `queue_jobs` rows spread across 29 days using covering index `queue_jobs_stats (sort_at, machine_id, source_id, lane, outcome, wait_ms)`:
+
+- 30-day window (`hours=720`, 50,000 matching rows): **100,002 rows read** (50,000 covering-index entries + 50,000 temp B-tree `GROUP BY` entries, 0 main-table reads), **28 ms** cold.
+- Repeated 30-day query within the 10-second cache window: **0 rows read**, **<1 ms**.
+- 24-hour window (`hours=24`, 862 matching rows out of 50,000): **1,726 rows read**.
+
+### Snapshot and broadcast bounds at 1,000 sessions
+
+Measured against `SqlBoardBackend` (`node:sqlite`) at 1,000 stored sessions:
+
+- 500 active + 500 ended sessions -> board snapshot carries 600 rows (all 500 active + 100 newest ended), **494 KB**, **7.1 ms**.
+- 1,000 active sessions -> board snapshot carries 1,000 rows, **766 KB**, **2.9 ms**.
+- Changing `N = 3` sessions out of 1,000 with `C = 2` connected WebSockets emits exactly `3 x 2 = 6` broadcast messages.
+
+### Hook latency and filesystem `RepoRef` cost
+
+Measured with `dist/hook.bundle.mjs` on macOS (Node 25.7):
+
+- Isolated filesystem `readRepoRef` on a linked Git worktree (no `git` subprocess): **p50 0.074 ms**, **p95 0.130 ms**.
+- End-to-end bundled hook invocation without `cwd` vs with a Git worktree `cwd`: **p50 79.1 ms / p95 87.1 ms** vs **p50 78.4 ms / p95 84.7 ms** (within Node startup noise).
+
+### Queue and T3 polling CPU costs
+
+- `GocchaPlacesAdapter.read` with 10 live tickets (stat-cached readdir + stat, no `flock`): **0.087 ms CPU / poll** (0.078 ms wall), **0.0043% CPU** at 2 s active cadence (plus occasional `lsof` at most every 30 s on macOS for tickets >= 15 s old, or `/proc/locks` on Linux).
+- `t3 thread list --json` and `t3 thread show --messages 1 --json` on macOS: **258.1 ms** and **229.7 ms** wall (~0.25 s CPU each), polled every 60 s across deduplicated projects with `show` bounded to `t3MaxShowsPerPoll = 15` (running/waiting/hook-linked/tracked-command threads only): ~0.4%–1.5% average CPU for typical 1–3 active projects.
+
+Reference VM baseline (2026-11-15, 1.5 shared CPUs):
 
 - 200 rapid tool pulses became 1 ingest request, 1 stored event, and 1 session write.
 - A direct flood of 250 stored events for one session left the event window at exactly 200.
-- Bundled hook latency was p50 91.3 ms and p95 108.2 ms.
-- An empty Node script on the same VM measured p95 95.8 ms. Most of the hook latency is Node startup, not project code.
-- The original 100 ms hook budget and the 50 ms target from the design notes are not reachable by a Node hook on this VM. The perf script asserts p95 under 150 ms on this class of machine. A faster hook needs a native shim. That is future work, and it does not change the request and write bounds, which are the cost drivers.
+- Bundled hook latency was p50 91.3 ms and p95 108.2 ms (empty Node script p95 95.8 ms). The perf script asserts p95 under 150 ms.

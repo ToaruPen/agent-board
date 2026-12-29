@@ -24,6 +24,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A test runs the store of an earlier release.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22

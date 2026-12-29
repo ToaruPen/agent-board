@@ -1,5 +1,7 @@
 {
   "dialogue_enabled": true,
   "endpoint": "https://REPLACE_ME.example.com",
-  "machine_id": "REPLACE_ME"
+  "github_enabled": false,
+  "machine_id": "REPLACE_ME",
+  "t3_enabled": false
 }
